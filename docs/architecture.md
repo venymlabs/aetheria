@@ -69,7 +69,19 @@ a log (`Secret<T>` is structurally unloggable). Nothing leaves your machine.
 | `@aetheria/tools` | `wallet_balance`, `scan_token`, `swap_jupiter` | ✅ typecheck-green |
 | `@aetheria/gateway` | BYOK OpenAI-compatible LLM proxy + pre-call budget gate | ✅ typecheck-green |
 | `@aetheria/channel-telegram` | grammY bot + inline confirm cards | ✅ typecheck-green |
-| `apps/engine` | Wire kernel + reconciler + bot; the `aetheria` CLI (`setup`/`start`) | ✅ typecheck-green |
+| `@aetheria/agent` | LLM tool-calling loop — reads freely, *proposes* trades the user confirms (never executes) | ✅ typecheck-green |
+| `@aetheria/memory` | Per-user SQLite memory (turns + facts), strictly user-scoped | ✅ typecheck-green |
+| `@aetheria/data` | PumpPortal keyless WS trade tape + signals engine (buy pressure, rug heat) | ✅ smoke-verified |
+| `@aetheria/strategy` | Autonomous strategy runner — DCA / TWAP / trailing-stop / take-profit | ✅ smoke-verified |
+| `@aetheria/mcp` | MCP server exposing the tools to IDEs (Cursor/Claude Code) over stdio | ✅ smoke-verified |
+| `apps/engine` | Wire everything; the `aetheria` CLI (`setup`/`start`/`mcp`/`doctor`) | ✅ typecheck-green |
+| `apps/control` | Hosted-tier control-plane scaffold (Hono; provisioning + billing pluggable) | ✅ scaffold, typecheck-green |
+
+Phases: **1** manual Telegram swaps behind the kernel · **2** agent loop + memory + live
+signals · **3** MCP + (more protocols via Jupiter routing) · **4** autonomous strategy
+runner · **5** hosted control-plane scaffold · **6** CI + Docker + security policy.
+The remaining production gate is an external security audit + live trading with
+funded wallets — see [`../SECURITY.md`](../SECURITY.md).
 
 ## Verify the core yourself
 

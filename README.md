@@ -60,12 +60,19 @@ double-spend.
 
 ## Status
 
-🚧 Early but real. The **phase-1 vertical is built and typechecks end-to-end**: an
-agent you talk to on Telegram that quotes, simulates, and executes a Jupiter swap
-with your own keys, behind a chokepoint that cannot exceed your cap or
-double-execute. The kernel ships with a zero-key selfcheck (18 invariants) and a
-custody round-trip smoke. To run it live you bring your own Telegram bot token,
-RPC, and LLM key (`aetheria setup`). See [`docs/architecture.md`](docs/architecture.md).
+🚧 Early but deep. **Phases 1–6 are built and the whole workspace typechecks
+end-to-end** (16 packages): manual Telegram swaps behind the kernel (1), an LLM
+agent loop with memory + live PumpPortal signals (2), an MCP server for IDEs (3),
+an autonomous strategy runner — DCA/TWAP/trailing-stop (4), a hosted control-plane
+scaffold (5), and CI + Docker + a security policy (6). The kernel ships a zero-key
+selfcheck (18 invariants) and a custody round-trip smoke; data/strategy/MCP have
+runtime smokes. To run it live you bring your own Telegram bot token, RPC, and LLM
+key (`aetheria setup`).
+
+The one gate left before "use with real money" is an **external security audit +
+live trading validation with funded wallets** — which is exactly the thing that
+can't be faked in a sandbox. See [`SECURITY.md`](SECURITY.md) and
+[`docs/architecture.md`](docs/architecture.md).
 
 ## Quickstart (phase 1)
 
