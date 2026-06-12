@@ -41,10 +41,20 @@ export async function runStart(): Promise<void> {
   }
 
   const bot = createBot(cfg.telegram.botToken.reveal(), runtime);
+  // Let the strategy runner ping the owner via Telegram, then start the data + strategy loops.
+  runtime.setNotifier(async (userId, text) => {
+    try {
+      await bot.api.sendMessage(userId, text);
+    } catch {
+      /* delivery best-effort */
+    }
+  });
+  runtime.start();
   console.log('Starting Telegram bot — talk to it now. Ctrl-C to stop.\n');
 
   const stop = () => {
     console.log('\nShutting down…');
+    runtime.stop();
     void bot.stop();
     process.exit(0);
   };

@@ -17,12 +17,18 @@ const HELP = [
   '/swap &lt;amount&gt; &lt;in&gt; &lt;out&gt;',
   '',
   '<b>Look</b>',
-  '/scan &lt;token&gt;  /wallet  /positions  /limits',
+  '/scan &lt;token&gt;  /signals &lt;token&gt;  /wallet  /positions  /limits',
+  '',
+  '<b>Automate</b>',
+  '/dca &lt;token&gt; &lt;amount&gt; &lt;minutes&gt; [budget]',
+  '/twap &lt;token&gt; &lt;total&gt; &lt;slices&gt; &lt;minutes&gt; [buy|sell]',
+  '/strategies',
   '',
   '<b>Control</b>',
   '/enable (arm live)  /disable  /panic (kill switch)',
   '',
-  'Or just talk to me. I boot in <b>dry-run</b> — nothing executes until you /enable.',
+  'Or just talk to me — I can scan tokens and set up trades for you to confirm.',
+  'I boot in <b>dry-run</b> — nothing executes until you /enable.',
 ].join('\n');
 
 function esc(s: string): string {
@@ -142,6 +148,49 @@ export function createBot(botToken: string, runtime: TradingRuntime): Bot {
   bot.command('sell', (ctx) => handleSwap(ctx, runtime, 'sell'));
   bot.command('swap', (ctx) => handleSwap(ctx, runtime, 'swap'));
 
+  bot.command('signals', async (ctx) => {
+    const a = arg(ctx);
+    if (!a) return void (await ctx.reply('Usage: /signals <mint or symbol>'));
+    const text = await runtime.signals(a);
+    await ctx.reply(`<pre>${esc(text)}</pre>`, { parse_mode: 'HTML' });
+  });
+
+  bot.command('strategies', async (ctx) => {
+    await ctx.reply(esc(await runtime.strategies(ctx.from?.id ?? 0)));
+  });
+
+  bot.command('dca', async (ctx) => {
+    const parts = arg(ctx).split(/\s+/).filter(Boolean);
+    const [token, amt, mins, total] = parts;
+    const amount = Number(amt);
+    const interval = Number(mins);
+    if (!token || !Number.isFinite(amount) || amount <= 0 || !Number.isFinite(interval) || interval <= 0) {
+      return void (await ctx.reply('Usage: /dca <token> <amountPerStepSOL> <intervalMinutes> [totalBudgetSOL]'));
+    }
+    const params: Record<string, number | string> = { token, amountUiPerStep: amount, intervalSec: Math.round(interval * 60) };
+    if (total !== undefined && Number.isFinite(Number(total))) params.totalBudgetUi = Number(total);
+    await ctx.reply(await runtime.startStrategy(ctx.from?.id ?? 0, 'dca', params));
+  });
+
+  bot.command('twap', async (ctx) => {
+    const parts = arg(ctx).split(/\s+/).filter(Boolean);
+    const [token, totalS, slicesS, minsS, side] = parts;
+    const total = Number(totalS);
+    const slices = Number(slicesS);
+    const mins = Number(minsS);
+    if (!token || !Number.isFinite(total) || total <= 0 || !Number.isFinite(slices) || slices < 1 || !Number.isFinite(mins) || mins <= 0) {
+      return void (await ctx.reply('Usage: /twap <token> <totalSOL> <slices> <intervalMinutes> [buy|sell]'));
+    }
+    const params: Record<string, number | string> = {
+      token,
+      totalUi: total,
+      slices: Math.round(slices),
+      intervalSec: Math.round(mins * 60),
+      side: side === 'sell' ? 'sell' : 'buy',
+    };
+    await ctx.reply(await runtime.startStrategy(ctx.from?.id ?? 0, 'twap', params));
+  });
+
   bot.on('callback_query:data', async (ctx) => {
     const data = ctx.callbackQuery.data;
     const fromId = ctx.from?.id ?? 0;
@@ -167,11 +216,17 @@ export function createBot(botToken: string, runtime: TradingRuntime): Bot {
     }
   });
 
-  // Free text → talk to the agent (commands are handled above).
+  // Free text → the agent loop: it can scan, check the wallet, and propose a trade.
   bot.on('message:text', async (ctx) => {
     if (ctx.message.text.startsWith('/')) return;
-    const reply = await runtime.chat(ctx.from?.id ?? 0, ctx.message.text);
-    await ctx.reply(esc(reply));
+    const res = await runtime.agentTurn(ctx.from?.id ?? 0, ctx.message.text);
+    if (res.text.trim().length > 0) await ctx.reply(esc(res.text));
+    if (res.card && res.card.pendingId) {
+      const keyboard = res.card.canConfirm
+        ? new InlineKeyboard().text('✅ Confirm', `cf:${res.card.pendingId}`).text('❌ Reject', `rj:${res.card.pendingId}`)
+        : undefined;
+      await ctx.reply(esc(res.card.text), { parse_mode: 'HTML', reply_markup: keyboard });
+    }
   });
 
   bot.catch((err) => {

@@ -12,6 +12,14 @@ export function dbPath(home: string): string {
   return join(home, 'aetheria.db');
 }
 
+export function memoryDbPath(home: string): string {
+  return join(home, 'memory.db');
+}
+
+export function strategyDbPath(home: string): string {
+  return join(home, 'strategy.db');
+}
+
 export function configPath(home: string): string {
   return join(home, 'config.json');
 }

@@ -1,4 +1,5 @@
 import { runDoctor } from '../doctor';
+import { runMcp } from '../mcp';
 import { runSetup } from '../setup';
 import { runStart } from '../start';
 
@@ -10,6 +11,7 @@ Usage: aetheria <command>
 Commands:
   setup     Generate an on-machine wallet + seal your BYOK keys (run this first)
   start     Unlock the vault and boot the Telegram bot
+  mcp       Expose the tools to an IDE over MCP (needs AETHERIA_VAULT_PASSPHRASE)
   doctor    Show local status (home dir, keystore, config)
 
 Your wallet and keys never leave this machine. The bot boots disarmed; /enable to go live.`);
@@ -23,6 +25,9 @@ async function main(): Promise<void> {
       break;
     case 'start':
       await runStart();
+      break;
+    case 'mcp':
+      await runMcp();
       break;
     case 'doctor':
       await runDoctor();

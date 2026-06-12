@@ -1,5 +1,6 @@
 import {
   type AetheriaConfig,
+  type AgentTurnResult,
   applyPolicyOverrides,
   defaultPolicy,
   formatAmount,
@@ -18,23 +19,30 @@ import {
   type TradingRuntime,
   USDC_DECIMALS,
   type WalletView,
+  WSOL_MINT,
 } from '@aetheria/shared';
-import { Keystore } from '@aetheria/vault';
+import type { Keystore } from '@aetheria/vault';
 import { LocalWallet } from '@aetheria/wallet';
 import { KernelStore, Reconciler, type ReconcileSummary, systemClock, TradeGatewayImpl } from '@aetheria/kernel';
 import { JupiterClient, MarketData, SelfRpcBroadcaster, SolanaRpc } from '@aetheria/integrations';
 import { OpenAiCompatibleGateway } from '@aetheria/gateway';
-import { scanTokenTool, shortMint, type SwapJupiterConfig, swapJupiterTool } from '@aetheria/tools';
+import { scanTokenTool, shortMint, type SwapJupiterConfig, swapJupiterTool, walletBalanceTool } from '@aetheria/tools';
+import { AgentLoop, type SwapProposal } from '@aetheria/agent';
+import { MemoryStore } from '@aetheria/memory';
+import { PumpPortalWatcher, SignalsEngine, TradeTape } from '@aetheria/data';
+import { type StrategyExecutor, type StrategyKind, StrategyRunner, StrategyStore } from '@aetheria/strategy';
 import { loadPolicyOverrides, savePolicyOverrides } from './config';
 import { isLikelyMint, KNOWN_MINTS } from './known-mints';
-import { dbPath } from './paths';
-import { systemPrompt } from './system-prompt';
+import { dbPath, memoryDbPath, strategyDbPath } from './paths';
+import { agentSystemPrompt } from './system-prompt';
 
 const PENDING_TTL_MS = 120_000;
+const STRATEGY_KINDS: readonly string[] = ['dca', 'twap', 'trailing_stop', 'take_profit'];
+
+type Notifier = (userId: number, text: string) => Promise<void>;
 
 interface PendingTrade {
   readonly cfg: SwapJupiterConfig;
-  readonly summary: string;
   readonly createdAt: number;
 }
 
@@ -43,21 +51,23 @@ function errMsg(e: unknown): string {
 }
 
 function makeLogger(): ToolLogger {
+  // stderr only — keeps stdout clean for the MCP stdio transport.
   return {
-    info: (m) => console.log('[tool]', m),
-    warn: (m) => console.warn('[tool]', m),
+    info: (m) => console.error('[tool]', m),
+    warn: (m) => console.error('[tool]', m),
     error: (m) => console.error('[tool]', m),
     debug: () => {},
   };
 }
 
-/** The engine's implementation of TradingRuntime — all orchestration lives here. */
+/** The engine's TradingRuntime: wires every package behind the kernel chokepoint. */
 export class AetheriaRuntime implements TradingRuntime {
   readonly ownerIds: readonly number[];
 
   #home: string;
   #wallet: LocalWallet;
   #solana: SolanaRpc;
+  #market: MarketData;
   #store: KernelStore;
   #reconciler: Reconciler;
   #llm: OpenAiCompatibleGateway;
@@ -66,13 +76,21 @@ export class AetheriaRuntime implements TradingRuntime {
   #overrides: PolicyOverrides;
   #pending = new Map<string, PendingTrade>();
 
+  #memory: MemoryStore;
+  #tape: TradeTape;
+  #watcher: PumpPortalWatcher;
+  #signals: SignalsEngine;
+  #strategyStore: StrategyStore;
+  #strategyRunner: StrategyRunner;
+  #notifier: Notifier | null = null;
+
   constructor(cfg: AetheriaConfig, home: string, keystore: Keystore) {
     this.#home = home;
     this.ownerIds = cfg.telegram.ownerIds;
     this.#wallet = LocalWallet.fromKeystore(keystore);
     this.#solana = new SolanaRpc(cfg.rpcUrl);
     const jupiter = new JupiterClient({});
-    const market = new MarketData({ birdeyeApiKey: cfg.birdeyeApiKey?.reveal() });
+    this.#market = new MarketData({ birdeyeApiKey: cfg.birdeyeApiKey?.reveal() });
     this.#store = new KernelStore(dbPath(home));
 
     this.#overrides = loadPolicyOverrides(home);
@@ -92,23 +110,77 @@ export class AetheriaRuntime implements TradingRuntime {
     });
     this.#reconciler = new Reconciler({ store: this.#store, confirmer: this.#solana, clock: systemClock });
     this.#llm = new OpenAiCompatibleGateway(cfg.llm);
-
     this.#toolCtx = {
       ownerWallet: this.#wallet.pubkey,
       rpcUrl: cfg.rpcUrl,
-      services: { solana: this.#solana, jupiter, market },
+      services: { solana: this.#solana, jupiter, market: this.#market },
       gateway,
       log: makeLogger(),
       signal: undefined,
     };
+
+    this.#memory = new MemoryStore(memoryDbPath(home));
+    this.#tape = new TradeTape();
+    this.#watcher = new PumpPortalWatcher({ onTrade: (t) => this.#tape.addTrade(t) });
+    this.#signals = new SignalsEngine(this.#tape);
+
+    this.#strategyStore = new StrategyStore(strategyDbPath(home));
+    const executor: StrategyExecutor = {
+      swap: async (req, idempotencyKey) => {
+        try {
+          const res = await swapJupiterTool.execute(this.#toolCtx, this.#reqToCfg(req), { idempotencyKey, confirmedByUser: true });
+          return { ok: !res.isError, text: res.text };
+        } catch (e) {
+          return { ok: false, text: errMsg(e) };
+        }
+      },
+      price: async (mint) => (await this.#market.tokenSnapshot(mint)).priceUsd,
+      notify: async (userId, text) => {
+        if (this.#notifier) await this.#notifier(userId, text);
+      },
+    };
+    this.#strategyRunner = new StrategyRunner(this.#strategyStore, executor);
   }
+
+  // ── lifecycle ──
 
   get walletAddress(): string {
     return this.#wallet.pubkey;
   }
 
+  toolContext(): ToolContext {
+    return this.#toolCtx;
+  }
+
+  setNotifier(fn: Notifier): void {
+    this.#notifier = fn;
+  }
+
   async recover(): Promise<ReconcileSummary> {
     return this.#reconciler.recover();
+  }
+
+  start(): void {
+    this.#watcher.start();
+    this.#strategyRunner.start();
+  }
+
+  stop(): void {
+    this.#watcher.stop();
+    this.#strategyRunner.stop();
+  }
+
+  // ── helpers ──
+
+  #reqToCfg(req: SwapRequest): SwapJupiterConfig {
+    return {
+      inputMint: req.inputMint,
+      outputMint: req.outputMint,
+      amountUi: req.amountUi,
+      slippageBps: req.slippageBps,
+      inputProvenance: 'user',
+      outputProvenance: 'user',
+    };
   }
 
   resolveMint(input: string): { mint: string; symbol: string } | null {
@@ -118,6 +190,8 @@ export class AetheriaRuntime implements TradingRuntime {
     if (isLikelyMint(trimmed)) return { mint: trimmed, symbol: shortMint(trimmed) };
     return null;
   }
+
+  // ── TradingRuntime ──
 
   async walletView(): Promise<WalletView> {
     const [solLamports, holdings] = await Promise.all([
@@ -158,15 +232,7 @@ export class AetheriaRuntime implements TradingRuntime {
   }
 
   async quoteSwap(req: SwapRequest): Promise<QuoteCard> {
-    const cfg: SwapJupiterConfig = {
-      inputMint: req.inputMint,
-      outputMint: req.outputMint,
-      amountUi: req.amountUi,
-      slippageBps: req.slippageBps,
-      inputProvenance: 'user',
-      outputProvenance: 'user',
-    };
-
+    const cfg = this.#reqToCfg(req);
     let preview;
     try {
       preview = await swapJupiterTool.simulate(this.#toolCtx, cfg);
@@ -177,7 +243,6 @@ export class AetheriaRuntime implements TradingRuntime {
       return { pendingId: '', text: 'Quote produced no executable route.', canConfirm: false, warnings: [] };
     }
 
-    // Ask the kernel for a dry-run verdict (guards + caps + simulation) without executing.
     const verdict = await this.#toolCtx.gateway.execute(preview.intent, {
       idempotencyKey: newIdempotencyKey(),
       dryRun: true,
@@ -192,7 +257,7 @@ export class AetheriaRuntime implements TradingRuntime {
     if (verdict.error) warnings.push(`kernel: ${verdict.error.code} — ${verdict.error.message}`);
 
     const pendingId = newId('pnd');
-    this.#pending.set(pendingId, { cfg, summary: preview.summary, createdAt: systemClock.now() });
+    this.#pending.set(pendingId, { cfg, createdAt: systemClock.now() });
 
     const lines = [preview.summary];
     const bucket = quoteBucketFor(req.inputMint);
@@ -202,7 +267,7 @@ export class AetheriaRuntime implements TradingRuntime {
       const left = caps.perDay - this.#store.usage(bucket, systemClock.now()).day;
       lines.push(`daily ${bucket.toUpperCase()} left: ${formatAmount(left < 0n ? 0n : left, dec)}`);
     }
-    if (warnings.length) lines.push('', ...warnings.map((w) => `⚠ ${w}`));
+    if (warnings.length > 0) lines.push('', ...warnings.map((w) => `⚠ ${w}`));
     if (!armed) lines.push('', 'DRY-RUN — arm with /enable to execute.');
     else if (!guardOk) lines.push('', 'This trade would be blocked by the kernel (see above).');
     else lines.push('', 'Tap Confirm to execute. The quote refreshes at execution.');
@@ -217,7 +282,6 @@ export class AetheriaRuntime implements TradingRuntime {
       return { ok: false, text: 'Quote expired — run the command again.', signature: undefined };
     }
     this.#pending.delete(pendingId);
-
     try {
       const res = await swapJupiterTool.execute(this.#toolCtx, pending.cfg, {
         idempotencyKey: newIdempotencyKey(),
@@ -247,7 +311,7 @@ export class AetheriaRuntime implements TradingRuntime {
     try {
       const completion = await this.#llm.chat(
         [
-          { role: 'system', content: systemPrompt(this.#wallet.pubkey) },
+          { role: 'system', content: agentSystemPrompt(this.#wallet.pubkey) },
           { role: 'user', content: text },
         ],
         { maxTokens: 500 },
@@ -256,5 +320,110 @@ export class AetheriaRuntime implements TradingRuntime {
     } catch (e) {
       return `LLM error: ${errMsg(e)}`;
     }
+  }
+
+  async agentTurn(userId: number, text: string): Promise<AgentTurnResult> {
+    const facts = this.#memory.contextBlock(userId);
+    const system = agentSystemPrompt(this.#wallet.pubkey) + (facts ? `\n\n${facts}` : '');
+    const loop = new AgentLoop({
+      gateway: this.#llm,
+      systemPrompt: system,
+      priorTurns: this.#memory.recentTurns(userId, 6),
+      runReadTool: (name, args) => this.#runReadTool(name, args),
+      proposeSwap: (p) => this.#proposeSwap(p),
+    });
+    let result: AgentTurnResult;
+    try {
+      result = await loop.run(text);
+    } catch (e) {
+      return { text: `Agent error: ${errMsg(e)}`, card: undefined };
+    }
+    this.#memory.addTurn(userId, 'user', text);
+    this.#memory.addTurn(userId, 'assistant', result.text);
+    return result;
+  }
+
+  async #runReadTool(name: string, args: Record<string, unknown>): Promise<string> {
+    if (name === 'wallet_balance') {
+      const res = await walletBalanceTool.execute(this.#toolCtx, {}, { idempotencyKey: newIdempotencyKey() });
+      return res.text;
+    }
+    if (name === 'scan_token') {
+      const raw = typeof args.mint === 'string' ? args.mint : '';
+      const resolved = this.resolveMint(raw);
+      const mint = resolved?.mint ?? raw;
+      if (!mint) return 'no mint provided';
+      const res = await scanTokenTool.execute(this.#toolCtx, { mint }, { idempotencyKey: newIdempotencyKey() });
+      return res.text;
+    }
+    return `unknown tool ${name}`;
+  }
+
+  async #proposeSwap(p: SwapProposal): Promise<{ card: QuoteCard | null; text: string }> {
+    let inputMint: string;
+    let outputMint: string;
+    if (p.action === 'buy') {
+      const tok = this.resolveMint(p.token ?? '');
+      if (!tok) return { card: null, text: `unknown token ${p.token ?? ''}` };
+      inputMint = WSOL_MINT;
+      outputMint = tok.mint;
+    } else if (p.action === 'sell') {
+      const tok = this.resolveMint(p.token ?? '');
+      if (!tok) return { card: null, text: `unknown token ${p.token ?? ''}` };
+      inputMint = tok.mint;
+      outputMint = WSOL_MINT;
+    } else {
+      const inTok = this.resolveMint(p.inputToken ?? '');
+      const outTok = this.resolveMint(p.outputToken ?? '');
+      if (!inTok || !outTok) return { card: null, text: 'unknown token(s)' };
+      inputMint = inTok.mint;
+      outputMint = outTok.mint;
+    }
+    const req: SwapRequest = { kind: p.action, amountUi: p.amount, inputMint, outputMint, slippageBps: undefined };
+    const card = await this.quoteSwap(req);
+    return { card, text: card.text };
+  }
+
+  async signals(symbolOrMint: string): Promise<string> {
+    const resolved = this.resolveMint(symbolOrMint);
+    const mint = resolved?.mint ?? symbolOrMint.trim();
+    if (!mint) return 'Provide a token mint or symbol.';
+    this.#watcher.subscribeTokenTrade(mint);
+    const summary = this.#signals.summary(mint);
+    return summary && summary.trim().length > 0
+      ? summary
+      : `Now watching ${shortMint(mint)} — no trades captured yet. Try /signals again in ~30s.`;
+  }
+
+  async strategies(userId: number): Promise<string> {
+    const list = this.#strategyStore.list(userId);
+    if (list.length === 0) return 'No strategies yet. Create one with /dca or /twap.';
+    return list
+      .map(
+        (s) =>
+          `${s.id.slice(0, 8)} · ${s.kind} · ${s.status} · runs ${s.runs}` +
+          (s.lastError ? ` · err: ${s.lastError.slice(0, 40)}` : ''),
+      )
+      .join('\n');
+  }
+
+  async startStrategy(userId: number, kind: string, params: Record<string, number | string>): Promise<string> {
+    if (!STRATEGY_KINDS.includes(kind)) {
+      return `Unknown strategy '${kind}'. Try: ${STRATEGY_KINDS.join(', ')}.`;
+    }
+    const p: Record<string, number | string> = { ...params };
+    if (typeof p.token === 'string') {
+      const r = this.resolveMint(p.token);
+      if (!r) return `Unknown token '${p.token}'.`;
+      p.token = r.mint;
+    }
+    if (kind === 'dca') p.spentUi = 0;
+    if (kind === 'twap') p.doneSlices = 0;
+    const row = this.#strategyStore.create(userId, kind as StrategyKind, p, systemClock.now());
+    const armed = this.#policyHolder.current.executionEnabled && !this.#policyHolder.current.killSwitch;
+    return (
+      `Started ${kind} strategy ${row.id.slice(0, 8)}.` +
+      (armed ? '' : ' Note: execution is DISARMED — /enable to let it trade (it pauses after repeated errors).')
+    );
   }
 }
