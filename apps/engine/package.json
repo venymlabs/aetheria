@@ -1,0 +1,28 @@
+{
+  "name": "@aetheria/engine",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "main": "./src/index.ts",
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "start": "tsx src/bin/aetheria.ts start",
+    "setup": "tsx src/bin/aetheria.ts setup"
+  },
+  "dependencies": {
+    "@aetheria/shared": "workspace:*",
+    "@aetheria/vault": "workspace:*",
+    "@aetheria/wallet": "workspace:*",
+    "@aetheria/kernel": "workspace:*",
+    "@aetheria/integrations": "workspace:*",
+    "@aetheria/gateway": "workspace:*",
+    "@aetheria/tools": "workspace:*",
+    "@aetheria/channel-telegram": "workspace:*",
+    "dotenv": "^16.4.7",
+    "prompts": "^2.4.2",
+    "zod": "^3.24.1"
+  },
+  "devDependencies": {
+    "@types/prompts": "^2.4.9"
+  }
+}
