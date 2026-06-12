@@ -60,9 +60,12 @@ double-spend.
 
 ## Status
 
-🚧 Early. Phase 1 in progress: an agent you talk to on Telegram that quotes,
-simulates, and executes a Jupiter swap with your own keys, behind a chokepoint
-that cannot exceed your cap or double-execute. See [`docs/architecture.md`](docs/architecture.md).
+🚧 Early but real. The **phase-1 vertical is built and typechecks end-to-end**: an
+agent you talk to on Telegram that quotes, simulates, and executes a Jupiter swap
+with your own keys, behind a chokepoint that cannot exceed your cap or
+double-execute. The kernel ships with a zero-key selfcheck (18 invariants) and a
+custody round-trip smoke. To run it live you bring your own Telegram bot token,
+RPC, and LLM key (`aetheria setup`). See [`docs/architecture.md`](docs/architecture.md).
 
 ## Quickstart (phase 1)
 

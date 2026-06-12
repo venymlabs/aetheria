@@ -65,11 +65,11 @@ a log (`Secret<T>` is structurally unloggable). Nothing leaves your machine.
 | `@aetheria/vault` | On-machine encrypted keystore (scrypt → AES-256-GCM, envelope DEK) | ✅ done + smoke-verified |
 | `@aetheria/wallet` | Local keygen + `LocalWallet` signer (one canonical base64 tx repr) | ✅ done + smoke-verified |
 | `@aetheria/kernel` | `KernelStore` (SQLite), `staticGuards`, `TradeGatewayImpl`, `Reconciler` | ✅ done + 18 invariants pass |
-| `@aetheria/integrations` | Jupiter Ultra / Birdeye / RPC clients implementing the kernel ports + `ToolServices` | ⏳ next |
-| `@aetheria/tools` | `wallet_balance`, `scan_token`, `swap_jupiter` | ⏳ next |
-| `@aetheria/gateway` | BYOK OpenAI-compatible LLM proxy + pre-call budget gate | ⏳ next |
-| `@aetheria/channel-telegram` | grammY bot + inline confirm cards | ⏳ next |
-| `apps/engine` | Wire kernel + reconciler + bot; the `aetheria` CLI (`setup`/`start`) | ⏳ next |
+| `@aetheria/integrations` | Jupiter Ultra / Birdeye / RPC clients implementing the kernel ports + `ToolServices` | ✅ typecheck-green |
+| `@aetheria/tools` | `wallet_balance`, `scan_token`, `swap_jupiter` | ✅ typecheck-green |
+| `@aetheria/gateway` | BYOK OpenAI-compatible LLM proxy + pre-call budget gate | ✅ typecheck-green |
+| `@aetheria/channel-telegram` | grammY bot + inline confirm cards | ✅ typecheck-green |
+| `apps/engine` | Wire kernel + reconciler + bot; the `aetheria` CLI (`setup`/`start`) | ✅ typecheck-green |
 
 ## Verify the core yourself
 
