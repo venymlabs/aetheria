@@ -1,0 +1,244 @@
+import Database from 'better-sqlite3';
+import type { JournalEvent, QuoteBucket, TradeState } from '@aetheria/shared';
+import { newReservationId } from '@aetheria/shared';
+
+const HOUR_MS = 3_600_000;
+const DAY_MS = 86_400_000;
+
+export interface SpendCapsBaseUnits {
+  readonly perTrade: bigint;
+  readonly perHour: bigint;
+  readonly perDay: bigint;
+}
+
+export type ReserveDenyReason = 'perTrade' | 'perHour' | 'perDay';
+
+export type ReserveOutcome =
+  | { readonly ok: true; readonly reservationId: string; readonly usedHour: bigint; readonly usedDay: bigint }
+  | { readonly ok: false; readonly reason: ReserveDenyReason; readonly cap: bigint; readonly would: bigint };
+
+export interface ReserveArgs {
+  readonly bucket: QuoteBucket;
+  readonly amount: bigint;
+  readonly caps: SpendCapsBaseUnits;
+  readonly tradeId: string;
+  readonly now: number;
+}
+
+export interface NewTradeRow {
+  readonly id: string;
+  readonly idempotencyKey: string;
+  readonly intentJson: string;
+  readonly inputMint: string;
+  readonly outputMint: string;
+  readonly inputAmount: bigint;
+  readonly lastValidBlockHeight: number;
+  readonly now: number;
+}
+
+export interface TradeRow {
+  readonly id: string;
+  readonly idempotency_key: string;
+  readonly state: TradeState;
+  readonly intent_json: string;
+  readonly signature: string | null;
+  readonly input_mint: string;
+  readonly output_mint: string;
+  readonly input_amount: string;
+  readonly last_valid_block_height: number;
+  readonly signed_wire: string | null;
+  readonly error: string | null;
+  readonly reservation_id: string | null;
+  readonly created_at: number;
+  readonly updated_at: number;
+}
+
+/**
+ * The kernel's single-writer store. better-sqlite3 is synchronous, so a
+ * transaction is atomic within this process; combined with the engine's
+ * boot-time advisory lock this gives race-free reserve-then-settle from day one.
+ */
+export class KernelStore {
+  #db: Database.Database;
+  #sumStmt: Database.Statement;
+  #insertSpend: Database.Statement;
+  #reserveTxn: (args: ReserveArgs) => ReserveOutcome;
+
+  constructor(dbPath: string) {
+    this.#db = new Database(dbPath);
+    this.#db.pragma('journal_mode = WAL');
+    this.#db.pragma('busy_timeout = 5000');
+    this.#db.pragma('foreign_keys = ON');
+    this.#migrate();
+
+    this.#sumStmt = this.#db.prepare(
+      `SELECT amount FROM spends WHERE bucket = ? AND state IN ('reserved','consumed') AND created_at >= ?`,
+    );
+    this.#insertSpend = this.#db.prepare(
+      `INSERT INTO spends (id, trade_id, bucket, amount, state, created_at) VALUES (?, ?, ?, ?, ?, ?)`,
+    );
+
+    this.#reserveTxn = this.#db.transaction((args: ReserveArgs): ReserveOutcome => {
+      const usedHour = this.#sumActive(args.bucket, args.now - HOUR_MS);
+      const usedDay = this.#sumActive(args.bucket, args.now - DAY_MS);
+      if (args.amount > args.caps.perTrade) {
+        return { ok: false, reason: 'perTrade', cap: args.caps.perTrade, would: args.amount };
+      }
+      if (usedHour + args.amount > args.caps.perHour) {
+        return { ok: false, reason: 'perHour', cap: args.caps.perHour, would: usedHour + args.amount };
+      }
+      if (usedDay + args.amount > args.caps.perDay) {
+        return { ok: false, reason: 'perDay', cap: args.caps.perDay, would: usedDay + args.amount };
+      }
+      const reservationId = newReservationId();
+      this.#insertSpend.run(reservationId, args.tradeId, args.bucket, args.amount.toString(), 'reserved', args.now);
+      return { ok: true, reservationId, usedHour, usedDay };
+    });
+  }
+
+  #migrate(): void {
+    this.#db.exec(`
+      CREATE TABLE IF NOT EXISTS trades (
+        id TEXT PRIMARY KEY,
+        idempotency_key TEXT UNIQUE NOT NULL,
+        state TEXT NOT NULL,
+        intent_json TEXT NOT NULL,
+        signature TEXT,
+        input_mint TEXT NOT NULL,
+        output_mint TEXT NOT NULL,
+        input_amount TEXT NOT NULL,
+        last_valid_block_height INTEGER NOT NULL,
+        signed_wire TEXT,
+        error TEXT,
+        reservation_id TEXT,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS spends (
+        id TEXT PRIMARY KEY,
+        trade_id TEXT NOT NULL,
+        bucket TEXT NOT NULL,
+        amount TEXT NOT NULL,
+        state TEXT NOT NULL,
+        created_at INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_spends_window ON spends (bucket, state, created_at);
+      CREATE TABLE IF NOT EXISTS idempotency (
+        key TEXT PRIMARY KEY,
+        trade_id TEXT NOT NULL,
+        created_at INTEGER NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS journal (
+        seq INTEGER PRIMARY KEY AUTOINCREMENT,
+        trade_id TEXT,
+        type TEXT NOT NULL,
+        payload TEXT NOT NULL,
+        at INTEGER NOT NULL
+      );
+    `);
+  }
+
+  #sumActive(bucket: QuoteBucket, since: number): bigint {
+    const rows = this.#sumStmt.all(bucket, since) as { amount: string }[];
+    let sum = 0n;
+    for (const row of rows) sum += BigInt(row.amount);
+    return sum;
+  }
+
+  /** Cumulative active spend in the rolling hour and day windows for a bucket. */
+  usage(bucket: QuoteBucket, now: number): { hour: bigint; day: bigint } {
+    return { hour: this.#sumActive(bucket, now - HOUR_MS), day: this.#sumActive(bucket, now - DAY_MS) };
+  }
+
+  /** Claim an idempotency key. Returns false if it was already used (a duplicate). */
+  claimIdempotency(key: string, tradeId: string, now: number): boolean {
+    const info = this.#db
+      .prepare(`INSERT OR IGNORE INTO idempotency (key, trade_id, created_at) VALUES (?, ?, ?)`)
+      .run(key, tradeId, now);
+    return info.changes > 0;
+  }
+
+  getTradeByIdempotency(key: string): TradeRow | undefined {
+    return this.#db.prepare(`SELECT * FROM trades WHERE idempotency_key = ?`).get(key) as TradeRow | undefined;
+  }
+
+  getTrade(id: string): TradeRow | undefined {
+    return this.#db.prepare(`SELECT * FROM trades WHERE id = ?`).get(id) as TradeRow | undefined;
+  }
+
+  reserve(args: ReserveArgs): ReserveOutcome {
+    return this.#reserveTxn(args);
+  }
+
+  releaseReservation(reservationId: string): void {
+    this.#db.prepare(`UPDATE spends SET state = 'released' WHERE id = ? AND state = 'reserved'`).run(reservationId);
+  }
+
+  consumeReservation(reservationId: string): void {
+    this.#db.prepare(`UPDATE spends SET state = 'consumed' WHERE id = ?`).run(reservationId);
+  }
+
+  insertTrade(row: NewTradeRow, reservationId: string | null): void {
+    this.#db
+      .prepare(
+        `INSERT INTO trades
+          (id, idempotency_key, state, intent_json, input_mint, output_mint, input_amount,
+           last_valid_block_height, reservation_id, created_at, updated_at)
+         VALUES (?, ?, 'reserved', ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        row.id,
+        row.idempotencyKey,
+        row.intentJson,
+        row.inputMint,
+        row.outputMint,
+        row.inputAmount.toString(),
+        row.lastValidBlockHeight,
+        reservationId,
+        row.now,
+        row.now,
+      );
+  }
+
+  /** Persist the fully-signed wire tx BEFORE broadcast (so a crash can be reconciled, never re-signed). */
+  persistSigned(id: string, signedWire: string, signature: string, now: number): void {
+    this.#db
+      .prepare(`UPDATE trades SET signed_wire = ?, signature = ?, updated_at = ? WHERE id = ?`)
+      .run(signedWire, signature, now, id);
+  }
+
+  setState(id: string, state: TradeState, now: number): void {
+    this.#db.prepare(`UPDATE trades SET state = ?, updated_at = ? WHERE id = ?`).run(state, now, id);
+  }
+
+  setSignature(id: string, signature: string, now: number): void {
+    this.#db.prepare(`UPDATE trades SET signature = ?, updated_at = ? WHERE id = ?`).run(signature, now, id);
+  }
+
+  fail(id: string, state: TradeState, error: string, now: number): void {
+    this.#db.prepare(`UPDATE trades SET state = ?, error = ?, updated_at = ? WHERE id = ?`).run(state, error, now, id);
+  }
+
+  /** Trades that were broadcast but never reached a terminal state — the reconciler's work list. */
+  pendingSent(): TradeRow[] {
+    return this.#db.prepare(`SELECT * FROM trades WHERE state = 'sent'`).all() as TradeRow[];
+  }
+
+  appendJournal(event: JournalEvent): void {
+    const tradeId = 'tradeId' in event ? event.tradeId : null;
+    this.#db
+      .prepare(`INSERT INTO journal (trade_id, type, payload, at) VALUES (?, ?, ?, ?)`)
+      .run(tradeId, event.type, JSON.stringify(event), event.at);
+  }
+
+  readJournal(tradeId: string): JournalEvent[] {
+    const rows = this.#db
+      .prepare(`SELECT payload FROM journal WHERE trade_id = ? ORDER BY seq ASC`)
+      .all(tradeId) as { payload: string }[];
+    return rows.map((r) => JSON.parse(r.payload) as JournalEvent);
+  }
+
+  close(): void {
+    this.#db.close();
+  }
+}
