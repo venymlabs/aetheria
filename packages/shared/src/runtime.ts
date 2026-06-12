@@ -40,6 +40,12 @@ export interface SwapRequest {
   readonly slippageBps: number | undefined;
 }
 
+/** Result of an LLM agent turn: free text, optionally with a trade card the user must confirm. */
+export interface AgentTurnResult {
+  readonly text: string;
+  readonly card: QuoteCard | undefined;
+}
+
 /**
  * The facade the Telegram channel consumes and the engine implements. Keeps all
  * orchestration (tools, kernel, gateway, pending-intent storage) on the engine
@@ -58,4 +64,12 @@ export interface TradingRuntime {
   rejectTrade(pendingId: string): Promise<void>;
   scanToken(mint: string): Promise<string>;
   chat(userId: number, text: string): Promise<string>;
+  /** A full LLM agent turn — may call read tools and propose a trade (which the user confirms). */
+  agentTurn(userId: number, text: string): Promise<AgentTurnResult>;
+  /** Live buy/sell-pressure + rug signals for a token from the local trade tape. */
+  signals(symbolOrMint: string): Promise<string>;
+  /** List this user's autonomous strategies. */
+  strategies(userId: number): Promise<string>;
+  /** Create an autonomous strategy (dca/twap/trailing_stop/take_profit). Returns a confirmation. */
+  startStrategy(userId: number, kind: string, params: Record<string, number | string>): Promise<string>;
 }
