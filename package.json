@@ -1,0 +1,28 @@
+{
+  "name": "aetheria",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Aetheria — a self-hosted, non-custodial Solana AI trading agent that lives in your Telegram. Your keys, your models, your wallet.",
+  "license": "Apache-2.0",
+  "type": "module",
+  "packageManager": "pnpm@10.11.0",
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "typecheck": "turbo run typecheck",
+    "build": "turbo run build",
+    "dev": "turbo run dev",
+    "selfcheck": "tsx packages/kernel/src/selfcheck/run.ts",
+    "aetheria": "tsx apps/engine/src/bin/aetheria.ts"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.2",
+    "tsx": "^4.19.2",
+    "turbo": "^2.3.3",
+    "typescript": "^5.7.2"
+  },
+  "pnpm": {
+    "onlyBuiltDependencies": ["better-sqlite3", "esbuild", "bufferutil", "utf-8-validate"]
+  }
+}

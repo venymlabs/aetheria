@@ -1,0 +1,19 @@
+node_modules/
+dist/
+.turbo/
+*.tsbuildinfo
+
+# Aetheria local state — NEVER commit. Holds the encrypted vault + keystore.
+.aetheria/
+*.aetheria.db
+*.aetheria.db-*
+
+# secrets
+.env
+.env.*
+!.env.example
+
+# logs / os
+*.log
+.DS_Store
+Thumbs.db
