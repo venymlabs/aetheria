@@ -4,6 +4,7 @@ import {
   applyPolicyOverrides,
   defaultPolicy,
   formatAmount,
+  type LlmToolSpec,
   newId,
   newIdempotencyKey,
   type PolicyConfig,
@@ -26,8 +27,15 @@ import { LocalWallet } from '@aetheria/wallet';
 import { KernelStore, Reconciler, type ReconcileSummary, systemClock, TradeGatewayImpl } from '@aetheria/kernel';
 import { JupiterClient, MarketData, SelfRpcBroadcaster, SolanaRpc } from '@aetheria/integrations';
 import { OpenAiCompatibleGateway } from '@aetheria/gateway';
-import { scanTokenTool, shortMint, type SwapJupiterConfig, swapJupiterTool, walletBalanceTool } from '@aetheria/tools';
-import { AgentLoop, type SwapProposal } from '@aetheria/agent';
+import {
+  listPositionsTool,
+  scanTokenTool,
+  shortMint,
+  type SwapJupiterConfig,
+  swapJupiterTool,
+  walletBalanceTool,
+} from '@aetheria/tools';
+import { AgentLoop, PROPOSE_SWAP_TOOL, type SwapProposal } from '@aetheria/agent';
 import { MemoryStore } from '@aetheria/memory';
 import { PumpPortalWatcher, SignalsEngine, TradeTape } from '@aetheria/data';
 import { type StrategyExecutor, type StrategyKind, StrategyRunner, StrategyStore } from '@aetheria/strategy';
@@ -38,6 +46,74 @@ import { agentSystemPrompt } from './system-prompt';
 
 const PENDING_TTL_MS = 120_000;
 const STRATEGY_KINDS: readonly string[] = ['dca', 'twap', 'trailing_stop', 'take_profit'];
+
+/** The functions the LLM agent may call. Reads are harmless; propose_swap only ever builds a confirm card. */
+const AGENT_TOOL_SPECS: readonly LlmToolSpec[] = [
+  {
+    type: 'function',
+    function: {
+      name: 'wallet_balance',
+      description: "Show the user's wallet SOL balance and raw SPL token holdings.",
+      parameters: { type: 'object', properties: {}, additionalProperties: false },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'list_positions',
+      description: 'List wallet holdings valued in USD with an approximate portfolio total.',
+      parameters: { type: 'object', properties: {}, additionalProperties: false },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'scan_token',
+      description: 'Scan a Solana token (symbol or mint): price, liquidity, volume, authorities, and a risk verdict.',
+      parameters: {
+        type: 'object',
+        properties: { mint: { type: 'string', description: 'token symbol (SOL/BONK/…) or mint address' } },
+        required: ['mint'],
+        additionalProperties: false,
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'token_signals',
+      description: 'Live trade-flow signals for a token from the local tape: buy/sell pressure (size-weighted), volume, and rug-heat.',
+      parameters: {
+        type: 'object',
+        properties: { mint: { type: 'string', description: 'token symbol or mint address' } },
+        required: ['mint'],
+        additionalProperties: false,
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'recent_trades',
+      description: 'Show the wallet\'s most recent trades the kernel executed (state, signature, amounts).',
+      parameters: { type: 'object', properties: {}, additionalProperties: false },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'remember',
+      description: 'Store a durable fact about the user (a preference, watchlist item, risk tolerance) for future turns.',
+      parameters: {
+        type: 'object',
+        properties: { fact: { type: 'string', description: 'a concise, durable fact about the user' } },
+        required: ['fact'],
+        additionalProperties: false,
+      },
+    },
+  },
+  PROPOSE_SWAP_TOOL,
+];
 
 type Notifier = (userId: number, text: string) => Promise<void>;
 
@@ -128,7 +204,14 @@ export class AetheriaRuntime implements TradingRuntime {
     const executor: StrategyExecutor = {
       swap: async (req, idempotencyKey) => {
         try {
-          const res = await swapJupiterTool.execute(this.#toolCtx, this.#reqToCfg(req), { idempotencyKey, confirmedByUser: true });
+          // Strategy mints are pinned by the user at creation (resolveMint), so they
+          // carry 'watchlist' provenance — NOT a blanket confirmedByUser override.
+          // If a strategy ever referenced an untrusted mint the kernel would block it,
+          // exactly as it would for an unattended human-less trade.
+          const res = await swapJupiterTool.execute(this.#toolCtx, this.#reqToCfg(req, 'watchlist'), {
+            idempotencyKey,
+            confirmedByUser: false,
+          });
           return { ok: !res.isError, text: res.text };
         } catch (e) {
           return { ok: false, text: errMsg(e) };
@@ -172,14 +255,14 @@ export class AetheriaRuntime implements TradingRuntime {
 
   // ── helpers ──
 
-  #reqToCfg(req: SwapRequest): SwapJupiterConfig {
+  #reqToCfg(req: SwapRequest, provenance: 'user' | 'watchlist' = 'user'): SwapJupiterConfig {
     return {
       inputMint: req.inputMint,
       outputMint: req.outputMint,
       amountUi: req.amountUi,
       slippageBps: req.slippageBps,
-      inputProvenance: 'user',
-      outputProvenance: 'user',
+      inputProvenance: provenance,
+      outputProvenance: provenance,
     };
   }
 
@@ -323,13 +406,15 @@ export class AetheriaRuntime implements TradingRuntime {
   }
 
   async agentTurn(userId: number, text: string): Promise<AgentTurnResult> {
-    const facts = this.#memory.contextBlock(userId);
+    // Retrieval-augmented context: the facts most RELEVANT to this turn, not just the newest.
+    const facts = this.#memory.contextBlockFor(userId, text);
     const system = agentSystemPrompt(this.#wallet.pubkey) + (facts ? `\n\n${facts}` : '');
     const loop = new AgentLoop({
       gateway: this.#llm,
       systemPrompt: system,
+      toolSpecs: AGENT_TOOL_SPECS,
       priorTurns: this.#memory.recentTurns(userId, 6),
-      runReadTool: (name, args) => this.#runReadTool(name, args),
+      runReadTool: (name, args) => this.#runReadTool(userId, name, args),
       proposeSwap: (p) => this.#proposeSwap(p),
     });
     let result: AgentTurnResult;
@@ -343,20 +428,54 @@ export class AetheriaRuntime implements TradingRuntime {
     return result;
   }
 
-  async #runReadTool(name: string, args: Record<string, unknown>): Promise<string> {
-    if (name === 'wallet_balance') {
-      const res = await walletBalanceTool.execute(this.#toolCtx, {}, { idempotencyKey: newIdempotencyKey() });
-      return res.text;
+  async #runReadTool(userId: number, name: string, args: Record<string, unknown>): Promise<string> {
+    switch (name) {
+      case 'wallet_balance': {
+        const res = await walletBalanceTool.execute(this.#toolCtx, {}, { idempotencyKey: newIdempotencyKey() });
+        return res.text;
+      }
+      case 'list_positions': {
+        const res = await listPositionsTool.execute(this.#toolCtx, {}, { idempotencyKey: newIdempotencyKey() });
+        return res.text;
+      }
+      case 'scan_token': {
+        const mint = this.#resolveArgMint(args);
+        if (!mint) return 'no mint provided';
+        const res = await scanTokenTool.execute(this.#toolCtx, { mint }, { idempotencyKey: newIdempotencyKey() });
+        return res.text;
+      }
+      case 'token_signals': {
+        const raw = typeof args.mint === 'string' ? args.mint : '';
+        return this.signals(raw);
+      }
+      case 'recent_trades':
+        return this.#recentTradesText();
+      case 'remember': {
+        const fact = typeof args.fact === 'string' ? args.fact.trim() : '';
+        if (!fact) return 'nothing to remember';
+        this.#memory.addFact(userId, fact.slice(0, 280), 'note');
+        return `noted: ${fact.slice(0, 120)}`;
+      }
+      default:
+        return `unknown tool ${name}`;
     }
-    if (name === 'scan_token') {
-      const raw = typeof args.mint === 'string' ? args.mint : '';
-      const resolved = this.resolveMint(raw);
-      const mint = resolved?.mint ?? raw;
-      if (!mint) return 'no mint provided';
-      const res = await scanTokenTool.execute(this.#toolCtx, { mint }, { idempotencyKey: newIdempotencyKey() });
-      return res.text;
-    }
-    return `unknown tool ${name}`;
+  }
+
+  #resolveArgMint(args: Record<string, unknown>): string {
+    const raw = typeof args.mint === 'string' ? args.mint : '';
+    return this.resolveMint(raw)?.mint ?? raw;
+  }
+
+  #recentTradesText(): string {
+    const rows = this.#store.recentTrades(8);
+    if (rows.length === 0) return 'no trades yet.';
+    return rows
+      .map((t) => {
+        const sig = t.signature ? ` · ${t.signature.slice(0, 8)}…` : '';
+        const err = t.error ? ` · ${t.error}` : '';
+        return `${t.state} · ${shortMint(t.input_mint)}→${shortMint(t.output_mint)}${sig}${err}`;
+      })
+      .join('\n');
   }
 
   async #proposeSwap(p: SwapProposal): Promise<{ card: QuoteCard | null; text: string }> {

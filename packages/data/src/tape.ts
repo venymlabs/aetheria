@@ -28,8 +28,16 @@ export interface TokenSignals {
   volumeSol: number;
   uniqueBuyers: number;
   uniqueSellers: number;
-  /** buys / (buys + sells) * 100; 0 when there are no trades. */
+  /** buys / (buys + sells) * 100 by COUNT; 0 when there are no trades. */
   buyPressurePct: number;
+  /** buyVol / (buyVol + sellVol) * 100 by SOL SIZE; 0 when no volume. The honest
+   *  "pressure" number — one whale buy outweighs a hundred dust buys. */
+  volumeWeightedBuyPressurePct: number;
+  /** Largest single trade (SOL) in the window — a size outlier / whale tell. */
+  largestTradeSol: number;
+  /** % price change from the earliest to the latest priced trade in the window
+   *  (undefined when fewer than two trades carried a price). */
+  priceChangePct?: number;
   /** Price (SOL) of the most recent trade in the window that carried one. */
   lastPriceSol?: number;
   /** Trade count in the window (buys + sells). */
@@ -81,10 +89,13 @@ export class TradeTape {
     let sells = 0;
     let buyVol = 0;
     let sellVol = 0;
+    let largestTradeSol = 0;
     const buyers = new Set<string>();
     const sellers = new Set<string>();
     let lastPriceSol: number | undefined;
     let lastTs = -Infinity;
+    let firstPriceSol: number | undefined;
+    let firstTs = Infinity;
 
     if (buf) {
       for (const t of buf) {
@@ -98,26 +109,43 @@ export class TradeTape {
           sellVol += t.solAmount;
           if (t.trader) sellers.add(t.trader);
         }
-        // Track the newest in-window price (buffer is newest-last, but guard ts anyway).
-        if (t.priceSol !== undefined && t.ts >= lastTs) {
-          lastTs = t.ts;
-          lastPriceSol = t.priceSol;
+        if (t.solAmount > largestTradeSol) largestTradeSol = t.solAmount;
+        if (t.priceSol !== undefined) {
+          // Newest in-window price (buffer is newest-last, but guard ts anyway).
+          if (t.ts >= lastTs) {
+            lastTs = t.ts;
+            lastPriceSol = t.priceSol;
+          }
+          // Earliest in-window price, for the window's price change.
+          if (t.ts <= firstTs) {
+            firstTs = t.ts;
+            firstPriceSol = t.priceSol;
+          }
         }
       }
     }
 
     const trades = buys + sells;
     const buyPressurePct = trades > 0 ? (buys / trades) * 100 : 0;
+    const volume = buyVol + sellVol;
+    const volumeWeightedBuyPressurePct = volume > 0 ? (buyVol / volume) * 100 : 0;
+    const priceChangePct =
+      firstPriceSol !== undefined && lastPriceSol !== undefined && firstPriceSol > 0 && firstTs < lastTs
+        ? ((lastPriceSol - firstPriceSol) / firstPriceSol) * 100
+        : undefined;
 
     return {
       mint,
       buys,
       sells,
       netSolFlow: buyVol - sellVol,
-      volumeSol: buyVol + sellVol,
+      volumeSol: volume,
       uniqueBuyers: buyers.size,
       uniqueSellers: sellers.size,
       buyPressurePct,
+      volumeWeightedBuyPressurePct,
+      largestTradeSol,
+      priceChangePct,
       lastPriceSol,
       trades,
     };

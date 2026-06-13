@@ -6,7 +6,18 @@ const PROVIDER_BASE_URLS: Record<string, string> = {
   groq: 'https://api.groq.com/openai/v1',
   together: 'https://api.together.xyz/v1',
   xai: 'https://api.x.ai/v1',
+  deepseek: 'https://api.deepseek.com/v1',
 };
+
+const MAX_RETRIES = 2;
+
+function backoffMs(attempt: number): number {
+  return 400 * 2 ** attempt; // 400ms, 800ms
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
 
 interface ChatJson {
   choices?: { message?: { content?: string | null; tool_calls?: readonly ToolCall[] }; finish_reason?: string }[];
@@ -77,17 +88,37 @@ export class OpenAiCompatibleGateway implements LlmGateway {
     };
     if (opts?.tools && opts.tools.length > 0) body.tools = opts.tools;
 
-    const res = await fetch(`${this.#baseUrl}/chat/completions`, {
-      method: 'POST',
-      headers,
-      body: JSON.stringify(body),
-    });
-    if (!res.ok) {
+    // Retry transient failures (429 / 5xx / network) with capped exponential
+    // backoff so a momentary provider hiccup doesn't kill the whole agent turn.
+    const payload = JSON.stringify(body);
+    let lastErr = '';
+    let j: ChatJson | null = null;
+    for (let attempt = 0; attempt <= MAX_RETRIES; attempt++) {
+      let res: Response;
+      try {
+        res = await fetch(`${this.#baseUrl}/chat/completions`, { method: 'POST', headers, body: payload });
+      } catch (e) {
+        lastErr = e instanceof Error ? e.message : String(e);
+        if (attempt < MAX_RETRIES) {
+          await sleep(backoffMs(attempt));
+          continue;
+        }
+        throw new Error(`LLM provider unreachable: ${lastErr}`);
+      }
+      if (res.ok) {
+        j = (await res.json()) as ChatJson;
+        break;
+      }
       const text = await res.text().catch(() => '');
-      throw new Error(`LLM provider error ${res.status}: ${text.slice(0, 300)}`);
+      lastErr = `LLM provider error ${res.status}: ${text.slice(0, 300)}`;
+      const retryable = res.status === 429 || res.status >= 500;
+      if (retryable && attempt < MAX_RETRIES) {
+        await sleep(backoffMs(attempt));
+        continue;
+      }
+      throw new Error(lastErr);
     }
-
-    const j = (await res.json()) as ChatJson;
+    if (!j) throw new Error(lastErr || 'LLM call failed');
     const choice = j.choices?.[0];
     const usageTokens = j.usage?.total_tokens ?? estimate;
     this.#usage.tokens += usageTokens;

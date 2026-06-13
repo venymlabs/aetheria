@@ -49,14 +49,27 @@ export class SignalsEngine {
       reasons.push(`modest buyer base (${s.uniqueBuyers} unique buyers)`);
     }
 
-    // 2. Pressure imbalance: extreme in EITHER direction is a tell.
-    const imbalance = Math.abs(s.buyPressurePct - 50); // 0 = balanced, 50 = fully one-sided.
+    // 2. Pressure imbalance: extreme in EITHER direction is a tell. Use the
+    //    SIZE-weighted pressure — count-based pressure is fooled by dust spam.
+    const imbalance = Math.abs(s.volumeWeightedBuyPressurePct - 50); // 0 = balanced, 50 = one-sided.
     if (imbalance >= 40) {
       score += 25;
-      reasons.push(`extreme one-sided flow (${s.buyPressurePct.toFixed(0)}% buys)`);
+      reasons.push(`extreme one-sided flow (${s.volumeWeightedBuyPressurePct.toFixed(0)}% buy volume)`);
     } else if (imbalance >= 25) {
       score += 12;
-      reasons.push(`lopsided flow (${s.buyPressurePct.toFixed(0)}% buys)`);
+      reasons.push(`lopsided flow (${s.volumeWeightedBuyPressurePct.toFixed(0)}% buy volume)`);
+    }
+
+    // 2b. Count/size divergence: many small buys masking large sells = distribution / wash.
+    if (s.trades >= 4 && s.buyPressurePct >= 60 && s.volumeWeightedBuyPressurePct <= 40) {
+      score += 18;
+      reasons.push(`buy count high but sell SIZE dominates (${s.buyPressurePct.toFixed(0)}% buys vs ${s.volumeWeightedBuyPressurePct.toFixed(0)}% buy volume)`);
+    }
+
+    // 2c. Single-trade dominance: one print is most of the window's volume.
+    if (s.volumeSol > 0 && s.trades >= 3 && s.largestTradeSol / s.volumeSol >= 0.8) {
+      score += 12;
+      reasons.push(`one trade is ${((s.largestTradeSol / s.volumeSol) * 100).toFixed(0)}% of volume`);
     }
 
     // 3. Sell-dominant flow draining SOL => active exit / dump.
@@ -97,12 +110,13 @@ export class SignalsEngine {
     const heat = this.rugHeatScore(mint, windowMs);
     const mins = Math.round(windowMs / 60_000);
     const price = s.lastPriceSol !== undefined ? `${s.lastPriceSol.toPrecision(4)} SOL` : 'n/a';
+    const move = s.priceChangePct !== undefined ? ` (${signed(s.priceChangePct)}%)` : '';
 
     return (
       `${short(mint)} · last ${mins}m: ${s.trades} trades ` +
-      `(${s.buys}B/${s.sells}S, ${s.buyPressurePct.toFixed(0)}% buy pressure) · ` +
+      `(${s.buys}B/${s.sells}S, ${s.volumeWeightedBuyPressurePct.toFixed(0)}% buy vol / ${s.buyPressurePct.toFixed(0)}% by count) · ` +
       `vol ${s.volumeSol.toFixed(2)} SOL · net ${signed(s.netSolFlow)} SOL · ` +
-      `${s.uniqueBuyers} buyers/${s.uniqueSellers} sellers · last px ${price} · ` +
+      `${s.uniqueBuyers} buyers/${s.uniqueSellers} sellers · px ${price}${move} · ` +
       `rug-heat ${heat.score}/100 [${rating(heat.score)}] — ${heat.reasons[0]}`
     );
   }

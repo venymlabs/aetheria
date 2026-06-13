@@ -10,6 +10,7 @@ export type GuardCode =
   | 'INSUFFICIENT_BALANCE' // wallet cannot cover the input leg + fees
   | 'SLIPPAGE_EXCEEDED' // requested slippage above maxSlippageBps
   | 'PRIORITY_FEE_EXCEEDED' // priority fee above the configured ceiling
+  | 'PRIORITY_FEE_INVALID' // priority fee is negative / non-finite
   | 'SIMULATION_FAILED' // preflight simulation errored
   | 'MIN_OUT_MISMATCH' // route min-out inconsistent with the clamped slippage
   | 'DUPLICATE_INTENT' // idempotency key already used

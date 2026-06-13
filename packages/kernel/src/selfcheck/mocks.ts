@@ -20,6 +20,8 @@ export class MockChain {
   fill: { inMint: string; inAmt: bigint; outMint: string; outAmt: bigint } | null = null;
   confirmStatus: ConfirmStatus = 'confirmed';
   simOk = true;
+  /** When set, MockBroadcaster.broadcast throws — models an RPC send failure. */
+  broadcastError: string | null = null;
 
   applyFill(): void {
     if (!this.fill) return;
@@ -73,6 +75,7 @@ export class MockBroadcaster implements Broadcaster {
     this.#chain = chain;
   }
   async broadcast(signed: SignedTx, _landHandle: string | undefined): Promise<{ signature: string }> {
+    if (this.#chain.broadcastError) throw new Error(this.#chain.broadcastError);
     if (this.#chain.confirmStatus === 'confirmed') this.#chain.applyFill();
     return { signature: signed.signature };
   }

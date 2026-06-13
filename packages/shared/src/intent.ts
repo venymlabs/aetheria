@@ -41,6 +41,13 @@ export interface TradeIntent {
   /** Opaque per-landmode handle (e.g. Jupiter Ultra requestId). Never secret. */
   readonly landHandle: string | undefined;
 
+  /**
+   * The priority fee (lamports) the built transaction will pay. Surfaced on the
+   * intent so the kernel can hard-cap it against policy — a tool/LLM can never
+   * set an unbounded fee that silently drains the wallet on top of the spend.
+   */
+  readonly priorityFeeLamports: number;
+
   /** The route/quote, for display and the post-confirm balance-delta check. */
   readonly quote: QuoteSummary;
 

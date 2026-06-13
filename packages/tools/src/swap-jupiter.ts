@@ -12,7 +12,9 @@ import {
 import { shortMint } from './util';
 
 const DEFAULT_SLIPPAGE_BPS = 50;
-const DEFAULT_PRIORITY_FEE_LAMPORTS = 200_000; // ~0.0002 SOL; phase 1 fixed (oracle-based fee is phase 3)
+// Baseline tip; the kernel re-caps the *actual* built fee against policy
+// (min absolute lamports, bps-of-notional), so this can never run away.
+const DEFAULT_PRIORITY_FEE_LAMPORTS = 200_000; // ~0.0002 SOL
 
 const configSchema = z.object({
   inputMint: z.string().min(32),
@@ -77,6 +79,7 @@ async function buildIntent(ctx: ToolContext, cfg: Config): Promise<{ intent: Tra
     lastValidBlockHeight: build.lastValidBlockHeight,
     landMode: 'self-rpc',
     landHandle: undefined,
+    priorityFeeLamports: build.prioritizationFeeLamports,
     quote,
     summary,
   };

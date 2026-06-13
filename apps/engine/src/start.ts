@@ -1,10 +1,11 @@
 import { existsSync } from 'node:fs';
 import prompts from 'prompts';
 import { config as loadDotenv } from 'dotenv';
+import { LockHeldError, ProcessLock } from '@aetheria/kernel';
 import { Keystore } from '@aetheria/vault';
 import { createBot } from '@aetheria/channel-telegram';
 import { buildConfig } from './config';
-import { homeDir, keystorePath } from './paths';
+import { homeDir, keystorePath, lockPath } from './paths';
 import { AetheriaRuntime } from './runtime';
 
 export async function runStart(): Promise<void> {
@@ -29,6 +30,20 @@ export async function runStart(): Promise<void> {
   } catch {
     console.log('Incorrect passphrase.');
     return;
+  }
+
+  // Enforce single-instance: a second engine on the same home dir would share the
+  // SQLite kernel store and could race the spend-cap check. This is the lock the
+  // store's cap-safety assumes.
+  const lock = new ProcessLock(lockPath(home));
+  try {
+    lock.acquire();
+  } catch (err) {
+    if (err instanceof LockHeldError) {
+      console.log(`Another Aetheria instance is already running (pid ${err.heldByPid}). Refusing to start a second writer.`);
+      return;
+    }
+    throw err;
   }
 
   const cfg = buildConfig(home, keystore);
@@ -56,6 +71,7 @@ export async function runStart(): Promise<void> {
     console.log('\nShutting down…');
     runtime.stop();
     void bot.stop();
+    lock.release();
     process.exit(0);
   };
   process.once('SIGINT', stop);

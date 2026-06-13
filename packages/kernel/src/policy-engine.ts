@@ -1,4 +1,4 @@
-import { GuardError, type PolicyConfig, slippageBps, type TradeIntent } from '@aetheria/shared';
+import { GuardError, type PolicyConfig, quoteBucketFor, slippageBps, type TradeIntent } from '@aetheria/shared';
 
 /** Tolerance between the route's encoded min-out and the clamped slippage (rounding/oracle drift). */
 const MIN_OUT_TOLERANCE_BPS = 50;
@@ -33,6 +33,31 @@ export function staticGuards(policy: PolicyConfig, intent: TradeIntent, opts: Gu
   // Untrusted (model/metadata-sourced) mints require an explicit human confirmation.
   if ((intent.inputProvenance === 'untrusted' || intent.outputProvenance === 'untrusted') && !opts.confirmedByUser) {
     throw new GuardError('MINT_NOT_PINNED', 'a mint in this trade is not pinned by you — explicit confirmation required');
+  }
+
+  // Priority fee is hard-capped: min(absolute lamports, bps-of-input-notional).
+  // Denominated on the input leg so no price oracle sits in the safety path — a
+  // tool or LLM can never request an unbounded fee that drains the wallet on top
+  // of the spend. The fee is only bounded by notional for quote-asset inputs
+  // (SOL/USDC); for a sell the absolute lamport ceiling alone applies.
+  if (intent.priorityFeeLamports < 0 || !Number.isFinite(intent.priorityFeeLamports)) {
+    throw new GuardError('PRIORITY_FEE_INVALID', 'priority fee must be a finite, non-negative lamport amount');
+  }
+  const feeLamports = BigInt(Math.floor(intent.priorityFeeLamports));
+  if (feeLamports > policy.priorityFeeMaxLamports) {
+    throw new GuardError(
+      'PRIORITY_FEE_EXCEEDED',
+      `priority fee ${feeLamports} lamports exceeds the ${policy.priorityFeeMaxLamports} lamport ceiling`,
+    );
+  }
+  if (quoteBucketFor(intent.input.mint)) {
+    const bpsCeiling = (intent.input.amount * BigInt(policy.priorityFeeMaxBps)) / 10_000n;
+    if (feeLamports > bpsCeiling) {
+      throw new GuardError(
+        'PRIORITY_FEE_EXCEEDED',
+        `priority fee ${feeLamports} lamports exceeds ${policy.priorityFeeMaxBps}bps of notional (${bpsCeiling})`,
+      );
+    }
   }
 
   // Slippage is hard-clamped regardless of what the user or the LLM asked for.

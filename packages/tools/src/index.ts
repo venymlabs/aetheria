@@ -1,5 +1,6 @@
 export { walletBalanceTool } from './wallet-balance';
-export { scanTokenTool } from './scan-token';
+export { scanTokenTool, assessTokenRisk } from './scan-token';
+export { listPositionsTool } from './list-positions';
 export { buildSwapIntent, swapJupiterTool } from './swap-jupiter';
 export type { SwapJupiterConfig } from './swap-jupiter';
 export { ALL_TOOLS, getTool } from './registry';

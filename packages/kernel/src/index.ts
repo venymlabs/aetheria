@@ -14,3 +14,4 @@ export type { TradeGatewayDeps } from './trade-gateway';
 export { Reconciler } from './reconciler';
 export type { ReconcileSummary, ReconcilerDeps } from './reconciler';
 export { ManualClock, systemClock } from './clock';
+export { LockHeldError, ProcessLock } from './lock';

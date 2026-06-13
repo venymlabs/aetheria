@@ -65,14 +65,75 @@ export class MemoryStore {
       .all(userId, limit) as MemoryFact[];
   }
 
-  /** A compact block of remembered facts for the agent's system context (empty if none). */
+  /**
+   * Facts ranked by lexical relevance to `query` (token overlap weighted by
+   * inverse document frequency, recency as a mild tie-break), then the most
+   * recent to fill the budget. No embeddings/native deps — deterministic and
+   * cheap, which is the right altitude for a per-user fact store of this size.
+   */
+  relevantFacts(userId: number, query: string, limit = 8): MemoryFact[] {
+    const all = this.facts(userId, 200);
+    if (all.length === 0) return [];
+    const qTokens = tokenize(query);
+    if (qTokens.size === 0) return all.slice(0, limit);
+
+    // Inverse document frequency over the candidate set.
+    const df = new Map<string, number>();
+    const factTokens = all.map((f) => {
+      const toks = tokenize(f.text);
+      for (const t of new Set(toks)) df.set(t, (df.get(t) ?? 0) + 1);
+      return toks;
+    });
+    const idf = (t: string): number => Math.log(1 + all.length / (1 + (df.get(t) ?? 0)));
+
+    const newest = all[0]?.at ?? 0;
+    const oldest = all[all.length - 1]?.at ?? newest;
+    const span = Math.max(1, newest - oldest);
+
+    const scored = all.map((f, i) => {
+      let score = 0;
+      const toks = factTokens[i] ?? new Set<string>();
+      for (const t of qTokens) if (toks.has(t)) score += idf(t);
+      const recency = (f.at - oldest) / span; // 0..1
+      return { fact: f, score: score + recency * 0.1 };
+    });
+
+    const hits = scored.filter((s) => s.score > 0.1).sort((a, b) => b.score - a.score);
+    const chosen = hits.slice(0, limit).map((s) => s.fact);
+    // If nothing matched the query, fall back to recency so context is never empty.
+    return chosen.length > 0 ? chosen : all.slice(0, limit);
+  }
+
+  /** A compact block of the most recent remembered facts for the agent's system context. */
   contextBlock(userId: number, limit = 10): string {
-    const facts = this.facts(userId, limit);
-    if (facts.length === 0) return '';
-    return 'Remembered about this user:\n' + facts.map((f) => `- ${f.text}`).join('\n');
+    return formatFacts(this.facts(userId, limit));
+  }
+
+  /** A compact block of facts most relevant to `query` (retrieval-augmented context). */
+  contextBlockFor(userId: number, query: string, limit = 8): string {
+    return formatFacts(this.relevantFacts(userId, query, limit));
   }
 
   close(): void {
     this.#db.close();
   }
+}
+
+const STOPWORDS = new Set([
+  'the', 'a', 'an', 'and', 'or', 'to', 'of', 'in', 'on', 'for', 'is', 'are', 'was', 'i', 'you',
+  'my', 'me', 'it', 'this', 'that', 'with', 'at', 'be', 'as', 'do', 'have', 'how', 'what', 'when',
+]);
+
+/** Lowercase word tokens (len ≥ 3), stopwords removed — the unit of lexical relevance. */
+function tokenize(text: string): Set<string> {
+  const out = new Set<string>();
+  for (const raw of text.toLowerCase().split(/[^a-z0-9]+/)) {
+    if (raw.length >= 3 && !STOPWORDS.has(raw)) out.add(raw);
+  }
+  return out;
+}
+
+function formatFacts(facts: readonly MemoryFact[]): string {
+  if (facts.length === 0) return '';
+  return 'Remembered about this user:\n' + facts.map((f) => `- ${f.text}`).join('\n');
 }

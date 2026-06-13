@@ -54,9 +54,13 @@ export interface TradeRow {
 }
 
 /**
- * The kernel's single-writer store. better-sqlite3 is synchronous, so a
- * transaction is atomic within this process; combined with the engine's
- * boot-time advisory lock this gives race-free reserve-then-settle from day one.
+ * The kernel's single-writer store. better-sqlite3 is synchronous, so the
+ * reserve transaction is atomic within this process; combined with the engine's
+ * boot-time {@link ProcessLock} (one writer per home dir, enforced — see
+ * `packages/kernel/src/lock.ts`) this gives race-free reserve-then-settle. The
+ * lock is what makes the cross-process half of that guarantee real rather than
+ * assumed: without it, a second engine on the same DB could pass the cap check
+ * before the first reservation row is visible.
  */
 export class KernelStore {
   #db: Database.Database;
@@ -222,6 +226,13 @@ export class KernelStore {
   /** Trades that were broadcast but never reached a terminal state — the reconciler's work list. */
   pendingSent(): TradeRow[] {
     return this.#db.prepare(`SELECT * FROM trades WHERE state = 'sent'`).all() as TradeRow[];
+  }
+
+  /** The most recent trades, newest-first — for the agent's "what did I trade" read tool. */
+  recentTrades(limit = 10): TradeRow[] {
+    return this.#db
+      .prepare(`SELECT * FROM trades ORDER BY created_at DESC LIMIT ?`)
+      .all(Math.max(1, Math.min(100, Math.floor(limit)))) as TradeRow[];
   }
 
   appendJournal(event: JournalEvent): void {

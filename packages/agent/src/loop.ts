@@ -18,7 +18,9 @@ export interface AgentDeps {
   readonly gateway: LlmGateway;
   /** System prompt for this agent (persona + tool contract). */
   readonly systemPrompt: string;
-  /** Run a READ tool by name (e.g. wallet_balance, scan_token) and return its text. */
+  /** The function specs the LLM may call (read tools + propose_swap). Built by the engine. */
+  readonly toolSpecs: readonly LlmToolSpec[];
+  /** Run a READ tool by name (e.g. wallet_balance, scan_token, token_signals) and return its text. */
   readonly runReadTool: (name: string, args: Record<string, unknown>) => Promise<string>;
   /** Build a confirm card for a proposed swap. Returns the card (if buildable) + a tool-result line. */
   readonly proposeSwap: (p: SwapProposal) => Promise<{ card: QuoteCard | null; text: string }>;
@@ -28,50 +30,27 @@ export interface AgentDeps {
   readonly maxTokensPerStep?: number;
 }
 
-/** The tools the LLM may call. Read tools are harmless; propose_swap NEVER executes — it builds a card the user must confirm. */
-const TOOL_SPECS: LlmToolSpec[] = [
-  {
-    type: 'function',
-    function: {
-      name: 'wallet_balance',
-      description: "Show the user's wallet SOL balance and SPL token holdings.",
-      parameters: { type: 'object', properties: {}, additionalProperties: false },
-    },
-  },
-  {
-    type: 'function',
-    function: {
-      name: 'scan_token',
-      description: 'Scan a Solana token by mint address: price, liquidity, volume, and rug-risk flags.',
-      parameters: {
-        type: 'object',
-        properties: { mint: { type: 'string', description: 'the token mint address' } },
-        required: ['mint'],
-        additionalProperties: false,
+/** The one tool that is special-cased: it builds a confirm card, it never executes. */
+export const PROPOSE_SWAP_TOOL: LlmToolSpec = {
+  type: 'function',
+  function: {
+    name: 'propose_swap',
+    description:
+      'Propose a trade for the user to CONFIRM. This does NOT execute — it shows the user a quote card with a Confirm button. Use for buy/sell/swap.',
+    parameters: {
+      type: 'object',
+      properties: {
+        action: { type: 'string', enum: ['buy', 'sell', 'swap'] },
+        amount: { type: 'number', description: 'amount of the input asset (SOL for buy, the token for sell)' },
+        token: { type: 'string', description: 'token symbol or mint for buy/sell' },
+        inputToken: { type: 'string', description: 'input token for a swap' },
+        outputToken: { type: 'string', description: 'output token for a swap' },
       },
+      required: ['action', 'amount'],
+      additionalProperties: false,
     },
   },
-  {
-    type: 'function',
-    function: {
-      name: 'propose_swap',
-      description:
-        'Propose a trade for the user to CONFIRM. This does NOT execute — it shows the user a quote card with a Confirm button. Use for buy/sell/swap.',
-      parameters: {
-        type: 'object',
-        properties: {
-          action: { type: 'string', enum: ['buy', 'sell', 'swap'] },
-          amount: { type: 'number', description: 'amount of the input asset (SOL for buy, the token for sell)' },
-          token: { type: 'string', description: 'token symbol or mint for buy/sell' },
-          inputToken: { type: 'string', description: 'input token for a swap' },
-          outputToken: { type: 'string', description: 'output token for a swap' },
-        },
-        required: ['action', 'amount'],
-        additionalProperties: false,
-      },
-    },
-  },
-];
+};
 
 function safeArgs(json: string): Record<string, unknown> {
   try {
@@ -107,7 +86,7 @@ export class AgentLoop {
     let finalText = '';
 
     for (let i = 0; i < maxIter; i++) {
-      const completion = await this.#d.gateway.chat(messages, { tools: TOOL_SPECS, maxTokens });
+      const completion = await this.#d.gateway.chat(messages, { tools: this.#d.toolSpecs, maxTokens });
       const m = completion.message;
       messages.push({ role: 'assistant', content: m.content, tool_calls: m.tool_calls });
 

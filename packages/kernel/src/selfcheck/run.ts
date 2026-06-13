@@ -2,11 +2,13 @@ import {
   defaultPolicy,
   type LandMode,
   newIdempotencyKey,
+  newTradeId,
   type PolicyConfig,
   type TradeIntent,
   WSOL_MINT,
 } from '@aetheria/shared';
 import { systemClock } from '../clock';
+import { Reconciler } from '../reconciler';
 import { KernelStore } from '../store';
 import { TradeGatewayImpl } from '../trade-gateway';
 import { MockBalances, MockBroadcaster, MockChain, MockConfirmer, MockMints, MockSimulator, MockWallet } from './mocks';
@@ -14,8 +16,10 @@ import { MockBalances, MockBroadcaster, MockChain, MockConfirmer, MockMints, Moc
 const BONK = 'BonkMint11111111111111111111111111111111111';
 
 let failures = 0;
+let total = 0;
 function check(name: string, ok: boolean, detail = ''): void {
   const status = ok ? 'PASS' : 'FAIL';
+  total += 1;
   if (!ok) failures += 1;
   // eslint-disable-next-line no-console
   console.log(`  [${status}] ${name}${detail ? ` — ${detail}` : ''}`);
@@ -63,6 +67,7 @@ function swapIntent(o: {
   outputMint?: string;
   outAmount?: bigint;
   slippageBps?: number;
+  priorityFeeLamports?: number;
   inputProvenance?: TradeIntent['inputProvenance'];
   outputProvenance?: TradeIntent['outputProvenance'];
 }): TradeIntent {
@@ -83,6 +88,7 @@ function swapIntent(o: {
     lastValidBlockHeight: 1000,
     landMode: 'self-rpc',
     landHandle: undefined,
+    priorityFeeLamports: o.priorityFeeLamports ?? 100_000,
     quote: {
       inAmount: o.inputAmount,
       outAmount,
@@ -201,8 +207,126 @@ async function run(): Promise<void> {
     check('day usage reflects only the consumed trade', env.store.usage('sol', env.clock.now()).day === HALF_SOL);
   }
 
-  console.log(`\n${failures === 0 ? 'ALL INVARIANTS HELD ✓' : `${failures} INVARIANT(S) FAILED ✗`}`);
+  // 10. Concurrency: two intents racing one shared cap — exactly one wins, no double-count.
+  {
+    const env = makeEnv({ policy: { capsSol: { perTrade: HALF_SOL, perHour: TWO_SOL, perDay: 600_000_000n } } });
+    env.chain.balances.set(WSOL_MINT, 100n * TWO_SOL);
+    env.chain.fill = { inMint: WSOL_MINT, inAmt: HALF_SOL, outMint: BONK, outAmt: 1_000_000n };
+    const a = env.gateway.execute(swapIntent({ inputAmount: HALF_SOL, outAmount: 1_000_000n }), { idempotencyKey: newIdempotencyKey() });
+    const b = env.gateway.execute(swapIntent({ inputAmount: HALF_SOL, outAmount: 1_000_000n }), { idempotencyKey: newIdempotencyKey() });
+    const [ra, rb] = await Promise.all([a, b]);
+    const confirmed = [ra, rb].filter((r) => r.state === 'confirmed').length;
+    const capped = [ra, rb].filter((r) => r.error?.code === 'CAP_EXCEEDED').length;
+    check('concurrent race: exactly one trade confirms', confirmed === 1, `confirmed=${confirmed}`);
+    check('concurrent race: the loser is cap-rejected', capped === 1, `capped=${capped}`);
+    check('concurrent race: cap counted once (no double-spend)', env.store.usage('sol', env.clock.now()).day === HALF_SOL);
+  }
+
+  // 11. Simulation failure releases the reservation and never broadcasts.
+  {
+    const env = makeEnv();
+    env.chain.balances.set(WSOL_MINT, TWO_SOL);
+    env.chain.simOk = false;
+    const r = await env.gateway.execute(swapIntent({ inputAmount: HALF_SOL }), { idempotencyKey: newIdempotencyKey() });
+    check('failed simulation is refused', r.error?.code === 'SIMULATION_FAILED', r.error?.code);
+    check('failed simulation releases the reservation', env.store.usage('sol', env.clock.now()).day === 0n);
+  }
+
+  // 12. Broadcast failure is terminal and releases the reservation.
+  {
+    const env = makeEnv();
+    env.chain.balances.set(WSOL_MINT, TWO_SOL);
+    env.chain.broadcastError = 'rpc send failed';
+    const r = await env.gateway.execute(swapIntent({ inputAmount: HALF_SOL }), { idempotencyKey: newIdempotencyKey() });
+    check('broadcast failure is reported', r.error?.code === 'BROADCAST_FAILED', r.error?.code);
+    check('broadcast failure releases the reservation', env.store.usage('sol', env.clock.now()).day === 0n);
+  }
+
+  // 13. Partial fill: settles confirmed but flags the shortfall, still consuming the cap.
+  {
+    const env = makeEnv();
+    env.chain.balances.set(WSOL_MINT, TWO_SOL);
+    // minOut for outAmount 1_000_000 @ 50bps ≈ 995_000; deliver less.
+    env.chain.fill = { inMint: WSOL_MINT, inAmt: HALF_SOL, outMint: BONK, outAmt: 900_000n };
+    const r = await env.gateway.execute(swapIntent({ inputAmount: HALF_SOL, outAmount: 1_000_000n }), { idempotencyKey: newIdempotencyKey() });
+    check('partial fill still confirms on-chain', r.state === 'confirmed', r.state);
+    check('partial fill flags SETTLE_SHORTFALL', r.error?.code === 'SETTLE_SHORTFALL', r.error?.code);
+    check('partial fill consumes the cap (spend happened)', env.store.usage('sol', env.clock.now()).day === HALF_SOL);
+  }
+
+  // 14. Priority-fee ceiling: absolute and bps-of-notional bounds are both enforced.
+  {
+    const env = makeEnv();
+    env.chain.balances.set(WSOL_MINT, TWO_SOL);
+    // Default ceiling is 0.005 SOL = 5_000_000 lamports; ask for 6_000_000.
+    const overAbsolute = await env.gateway.execute(swapIntent({ inputAmount: HALF_SOL, priorityFeeLamports: 6_000_000 }), {
+      idempotencyKey: newIdempotencyKey(),
+    });
+    check('priority fee over the absolute cap is refused', overAbsolute.error?.code === 'PRIORITY_FEE_EXCEEDED', overAbsolute.error?.code);
+    // bps cap: 50bps of HALF_SOL (500_000_000) = 2_500_000; 3_000_000 is under absolute but over bps.
+    const overBps = await env.gateway.execute(swapIntent({ inputAmount: HALF_SOL, priorityFeeLamports: 3_000_000 }), {
+      idempotencyKey: newIdempotencyKey(),
+    });
+    check('priority fee over the bps-of-notional cap is refused', overBps.error?.code === 'PRIORITY_FEE_EXCEEDED', overBps.error?.code);
+  }
+
+  // 15. Reconciler: a crash-interrupted 'sent' trade is resolved ONCE, never re-signed.
+  {
+    // 15a. It actually confirmed on-chain → consume the reservation.
+    const env = makeEnv();
+    const reservationId = seedSentTrade(env.store, HALF_SOL);
+    env.chain.confirmStatus = 'confirmed';
+    const rec = new Reconciler({ store: env.store, confirmer: new MockConfirmer(env.chain), clock: env.clock });
+    const summary = await rec.recover();
+    check('reconciler confirms a landed sent-trade', summary.confirmed === 1 && summary.checked === 1, JSON.stringify(summary));
+    check('reconciler consumes the cap for a confirmed trade', env.store.usage('sol', env.clock.now()).day === HALF_SOL);
+    void reservationId;
+  }
+  {
+    // 15b. It expired → release the reservation, mark terminal.
+    const env = makeEnv();
+    seedSentTrade(env.store, HALF_SOL);
+    env.chain.confirmStatus = 'expired';
+    const rec = new Reconciler({ store: env.store, confirmer: new MockConfirmer(env.chain), clock: env.clock });
+    const summary = await rec.recover();
+    check('reconciler fails an expired sent-trade', summary.failed === 1 && summary.checked === 1, JSON.stringify(summary));
+    check('reconciler releases the cap for an expired trade', env.store.usage('sol', env.clock.now()).day === 0n);
+  }
+
+  console.log(`\n${total} checks · ${failures === 0 ? 'ALL INVARIANTS HELD ✓' : `${failures} INVARIANT(S) FAILED ✗`}`);
   if (failures > 0) process.exitCode = 1;
+}
+
+/** Seed a trade left in 'sent' (crash-interrupted, after broadcast) with a live reservation. */
+function seedSentTrade(store: KernelStore, amount: bigint): string {
+  const now = systemClock.now();
+  const tradeId = newTradeId();
+  const key = newIdempotencyKey();
+  store.claimIdempotency(key, tradeId, now);
+  const outcome = store.reserve({
+    bucket: 'sol',
+    amount,
+    caps: { perTrade: amount, perHour: amount * 10n, perDay: amount * 10n },
+    tradeId,
+    now,
+  });
+  if (!outcome.ok) throw new Error('seed reservation failed');
+  store.insertTrade(
+    {
+      id: tradeId,
+      idempotencyKey: key,
+      intentJson: '{}',
+      inputMint: WSOL_MINT,
+      outputMint: BONK,
+      inputAmount: amount,
+      lastValidBlockHeight: 1000,
+      now,
+    },
+    outcome.reservationId,
+  );
+  store.persistSigned(tradeId, 'AQAB', `seedsig_${tradeId}`, now);
+  store.setState(tradeId, 'sent', now);
+  return outcome.reservationId;
 }
 
 run().catch((err) => {

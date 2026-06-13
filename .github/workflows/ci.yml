@@ -29,3 +29,6 @@ jobs:
 
       - name: Kernel invariant selfcheck
         run: pnpm --filter @aetheria/kernel run selfcheck
+
+      - name: Unit tests
+        run: pnpm test

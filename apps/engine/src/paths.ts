@@ -27,3 +27,8 @@ export function configPath(home: string): string {
 export function policyPath(home: string): string {
   return join(home, 'policy.json');
 }
+
+/** Single-instance boot lock — one engine writer per home dir (see kernel ProcessLock). */
+export function lockPath(home: string): string {
+  return join(home, 'aetheria.lock');
+}

@@ -1,9 +1,10 @@
 import { existsSync } from 'node:fs';
+import { LockHeldError, ProcessLock } from '@aetheria/kernel';
 import { Keystore } from '@aetheria/vault';
 import { ALL_TOOLS } from '@aetheria/tools';
 import { createMcpServer, runStdio } from '@aetheria/mcp';
 import { buildConfig } from './config';
-import { homeDir, keystorePath } from './paths';
+import { homeDir, keystorePath, lockPath } from './paths';
 import { AetheriaRuntime } from './runtime';
 
 /**
@@ -33,6 +34,24 @@ export async function runMcp(): Promise<void> {
     process.exitCode = 1;
     return;
   }
+  // The MCP server exposes the spend tool, so it is a kernel writer too. Share the
+  // single-instance lock with `aetheria start` — never two writers on one store.
+  const lock = new ProcessLock(lockPath(home));
+  try {
+    lock.acquire();
+  } catch (err) {
+    if (err instanceof LockHeldError) {
+      console.error(`Another Aetheria instance (pid ${err.heldByPid}) holds the lock — stop it before running MCP.`);
+      process.exitCode = 1;
+      return;
+    }
+    throw err;
+  }
+  const release = () => lock.release();
+  process.once('SIGINT', release);
+  process.once('SIGTERM', release);
+  process.once('exit', release);
+
   const cfg = buildConfig(home, keystore);
   const runtime = new AetheriaRuntime(cfg, home, keystore);
   const server = createMcpServer({ tools: [...ALL_TOOLS], makeContext: () => runtime.toolContext() });
