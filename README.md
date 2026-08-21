@@ -1,3 +1,20 @@
+> [!IMPORTANT]
+> **Aetheria has moved. This repository is archived and read-only.**
+>
+> The work here lives on in **[ARI OS](https://github.com/venymlabs/ari-os)**, which is now
+> the single Solana autonomous trading agent OS. Aetheria's kernel, vault, Solana adapters,
+> market data feed, strategy runner and MCP server were all absorbed there, alongside a Drift
+> perpetuals venue, Meteora DLMM liquidity management, a pump.fun bonding-curve client, and a
+> control dashboard the daemon serves itself.
+>
+> The idea this project existed to prove went with it: **the model only ever proposes an
+> intent, and one deterministic kernel decides.** ARI OS pairs that with a signer in a
+> separate process, so the reasoning and the keys never share an address space.
+>
+> Two things deliberately did not move. Aetheria's memory store was weaker than the
+> destination's, and its Telegram confirm-card depends on an approvals queue that does not
+> exist yet — a gap ARI OS leaves visible rather than papering over.
+
 <div align="center">
 
 # ✦ Aetheria
