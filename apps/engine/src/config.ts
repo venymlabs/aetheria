@@ -8,6 +8,7 @@ import {
   defaultPolicy,
   type PolicyConfig,
   type PolicyOverrides,
+  providerExtraBody,
 } from '@aetheria/shared';
 import type { Keystore } from '@aetheria/vault';
 import { configPath, policyPath } from './paths';
@@ -84,6 +85,7 @@ export function buildConfig(home: string, keystore: Keystore): AetheriaConfig {
       baseUrl: file.llm.baseUrl,
       perTurnTokenBudget: 60_000,
       perDayTokenBudget: 2_000_000,
+      extraBody: providerExtraBody(file.llm.provider),
     },
     birdeyeApiKey: keystore.has(BIRDEYE_KEY_ID) ? keystore.reveal(BIRDEYE_KEY_ID) : undefined,
     policy,

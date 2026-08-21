@@ -47,13 +47,17 @@ import { agentSystemPrompt } from './system-prompt';
 const PENDING_TTL_MS = 120_000;
 const STRATEGY_KINDS: readonly string[] = ['dca', 'twap', 'trailing_stop', 'take_profit'];
 
-/** The functions the LLM agent may call. Reads are harmless; propose_swap only ever builds a confirm card. */
+/**
+ * The functions the LLM agent may call. Reads are harmless; propose_swap only
+ * ever builds a confirm card. Descriptions are deliberately terse — this block
+ * is resent on every model call, so every word is recurring context cost.
+ */
 const AGENT_TOOL_SPECS: readonly LlmToolSpec[] = [
   {
     type: 'function',
     function: {
       name: 'wallet_balance',
-      description: "Show the user's wallet SOL balance and raw SPL token holdings.",
+      description: 'Wallet SOL + raw token holdings.',
       parameters: { type: 'object', properties: {}, additionalProperties: false },
     },
   },
@@ -61,7 +65,7 @@ const AGENT_TOOL_SPECS: readonly LlmToolSpec[] = [
     type: 'function',
     function: {
       name: 'list_positions',
-      description: 'List wallet holdings valued in USD with an approximate portfolio total.',
+      description: 'Holdings valued in USD + portfolio total.',
       parameters: { type: 'object', properties: {}, additionalProperties: false },
     },
   },
@@ -69,10 +73,10 @@ const AGENT_TOOL_SPECS: readonly LlmToolSpec[] = [
     type: 'function',
     function: {
       name: 'scan_token',
-      description: 'Scan a Solana token (symbol or mint): price, liquidity, volume, authorities, and a risk verdict.',
+      description: 'Token price/liquidity/authorities/risk. mint = symbol or address.',
       parameters: {
         type: 'object',
-        properties: { mint: { type: 'string', description: 'token symbol (SOL/BONK/…) or mint address' } },
+        properties: { mint: { type: 'string' } },
         required: ['mint'],
         additionalProperties: false,
       },
@@ -82,10 +86,10 @@ const AGENT_TOOL_SPECS: readonly LlmToolSpec[] = [
     type: 'function',
     function: {
       name: 'token_signals',
-      description: 'Live trade-flow signals for a token from the local tape: buy/sell pressure (size-weighted), volume, and rug-heat.',
+      description: 'Live buy/sell pressure + rug-heat from the trade tape. mint = symbol or address.',
       parameters: {
         type: 'object',
-        properties: { mint: { type: 'string', description: 'token symbol or mint address' } },
+        properties: { mint: { type: 'string' } },
         required: ['mint'],
         additionalProperties: false,
       },
@@ -95,7 +99,7 @@ const AGENT_TOOL_SPECS: readonly LlmToolSpec[] = [
     type: 'function',
     function: {
       name: 'recent_trades',
-      description: 'Show the wallet\'s most recent trades the kernel executed (state, signature, amounts).',
+      description: 'Recent kernel-executed trades.',
       parameters: { type: 'object', properties: {}, additionalProperties: false },
     },
   },
@@ -103,10 +107,10 @@ const AGENT_TOOL_SPECS: readonly LlmToolSpec[] = [
     type: 'function',
     function: {
       name: 'remember',
-      description: 'Store a durable fact about the user (a preference, watchlist item, risk tolerance) for future turns.',
+      description: 'Store a durable user fact (preference/watchlist/risk). arg: fact.',
       parameters: {
         type: 'object',
-        properties: { fact: { type: 'string', description: 'a concise, durable fact about the user' } },
+        properties: { fact: { type: 'string' } },
         required: ['fact'],
         additionalProperties: false,
       },

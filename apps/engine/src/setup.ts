@@ -43,6 +43,7 @@ export async function runSetup(): Promise<void> {
         { title: 'Groq', value: 'groq' },
         { title: 'xAI', value: 'xai' },
         { title: 'Together', value: 'together' },
+        { title: 'Lemonade (local, thinking off)', value: 'lemonade' },
       ],
     },
     { type: 'password', name: 'llmKey', message: 'LLM API key' },

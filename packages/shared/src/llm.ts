@@ -40,6 +40,8 @@ export interface LlmChatOptions {
   readonly maxTokens?: number;
   readonly temperature?: number;
   readonly tools?: readonly LlmToolSpec[];
+  /** Per-call provider-specific body fields, merged over LlmConfig.extraBody. */
+  readonly extraBody?: Record<string, unknown>;
 }
 
 /**

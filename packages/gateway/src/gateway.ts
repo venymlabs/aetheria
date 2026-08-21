@@ -7,6 +7,8 @@ const PROVIDER_BASE_URLS: Record<string, string> = {
   together: 'https://api.together.xyz/v1',
   xai: 'https://api.x.ai/v1',
   deepseek: 'https://api.deepseek.com/v1',
+  lemonade: 'http://localhost:13305/api/v1', // AMD Lemonade local OpenAI-compatible server
+  ollama: 'http://localhost:11434/v1',
 };
 
 const MAX_RETRIES = 2;
@@ -87,6 +89,11 @@ export class OpenAiCompatibleGateway implements LlmGateway {
       temperature: opts?.temperature ?? 0.3,
     };
     if (opts?.tools && opts.tools.length > 0) body.tools = opts.tools;
+    // Provider-specific passthrough (config default, then per-call override). Used for
+    // local-server knobs like `chat_template_kwargs: { enable_thinking: false }`.
+    // Core fields are set above; extraBody must not carry `model`/`messages`.
+    if (this.#config.extraBody) Object.assign(body, this.#config.extraBody);
+    if (opts?.extraBody) Object.assign(body, opts.extraBody);
 
     // Retry transient failures (429 / 5xx / network) with capped exponential
     // backoff so a momentary provider hiccup doesn't kill the whole agent turn.

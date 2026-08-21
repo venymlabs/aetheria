@@ -81,6 +81,17 @@ export function applyPolicyOverrides(base: PolicyConfig, o: PolicyOverrides): Po
   };
 }
 
+/**
+ * Provider-specific request-body defaults. llama.cpp-backed local servers
+ * (Lemonade) accept `chat_template_kwargs` to suppress a reasoning model's
+ * thinking trace — a ~4× output-token saving on tool-routing steps, and often
+ * the difference between fitting a small context window and overflowing it.
+ */
+export function providerExtraBody(provider: string): Record<string, unknown> | undefined {
+  if (provider === 'lemonade') return { chat_template_kwargs: { enable_thinking: false } };
+  return undefined;
+}
+
 function parseOwnerIds(raw: string): number[] {
   const ids = raw
     .split(',')
@@ -114,6 +125,7 @@ export function configFromEnv(env: Record<string, string | undefined>, policy: P
       baseUrl: e.AETHERIA_LLM_BASE_URL,
       perTurnTokenBudget: 60_000,
       perDayTokenBudget: 2_000_000,
+      extraBody: providerExtraBody(e.AETHERIA_LLM_PROVIDER),
     },
     birdeyeApiKey: e.AETHERIA_BIRDEYE_API_KEY ? new Secret(e.AETHERIA_BIRDEYE_API_KEY, 'birdeye-key') : undefined,
     policy,

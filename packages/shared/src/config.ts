@@ -2,12 +2,19 @@ import type { Secret } from './branded';
 import type { PolicyConfig } from './policy';
 
 export interface LlmConfig {
-  readonly provider: string; // 'openai' | 'openrouter' | 'groq' | 'anthropic' | 'ollama' | ...
+  readonly provider: string; // 'openai' | 'openrouter' | 'groq' | 'lemonade' | 'ollama' | ...
   readonly apiKey: Secret;
   readonly model: string;
   readonly baseUrl: string | undefined; // OpenAI-compatible base url, if not the provider default
   readonly perTurnTokenBudget: number;
   readonly perDayTokenBudget: number;
+  /**
+   * Provider-specific request-body fields merged into every chat call. Used to
+   * pass non-OpenAI knobs to local servers — e.g. llama.cpp / Lemonade accept
+   * `{ chat_template_kwargs: { enable_thinking: false } }` to suppress Qwen's
+   * reasoning trace, which cuts output tokens ~4× on tool-routing steps.
+   */
+  readonly extraBody?: Record<string, unknown>;
 }
 
 export interface TelegramConfig {

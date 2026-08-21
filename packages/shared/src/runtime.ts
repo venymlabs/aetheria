@@ -40,10 +40,21 @@ export interface SwapRequest {
   readonly slippageBps: number | undefined;
 }
 
+/** Token accounting for an agent turn, summed across every LLM call it made. */
+export interface AgentUsage {
+  readonly promptTokens: number;
+  readonly completionTokens: number;
+  readonly totalTokens: number;
+  /** Number of LLM round-trips (model calls) the turn took. */
+  readonly calls: number;
+}
+
 /** Result of an LLM agent turn: free text, optionally with a trade card the user must confirm. */
 export interface AgentTurnResult {
   readonly text: string;
   readonly card: QuoteCard | undefined;
+  /** Best-effort token usage for the whole turn (present when the provider reports usage). */
+  readonly usage?: AgentUsage;
 }
 
 /**
